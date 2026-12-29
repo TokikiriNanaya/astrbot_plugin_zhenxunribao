@@ -34,7 +34,12 @@ class ZhenxunReportPlugin(Star):
         self.http_session = aiohttp.ClientSession()
 
         api_token = config.get("api_token", "")
-        self.bgm_api = BGMAPI(session=self.http_session)
+        self.bgm_api = BGMAPI(
+            session=self.http_session,
+            api_proxies=config.get("bgm_api_proxies", []),
+            image_proxies=config.get("bgm_image_proxies", []),
+            timeout=config.get("bgm_request_timeout", 25),
+        )
         self.bilibili_api = BilibiliAPI(session=self.http_session)
         self.hitokoto_api = HitokotoAPI(token=api_token, session=self.http_session)
         self.holiday_api = HolidayAPI(token=api_token, session=self.http_session)

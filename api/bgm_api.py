@@ -1,153 +1,177 @@
 """
 BGM (Bangumi) API 处理模块
-用于获取今日新番数据，供日报模板使用
+用于获取今日新番数据，供日报模板使用。
+
+支持在插件配置中自填 API / 图片反代地址（可填多个，按顺序逐个尝试）。
 """
-import aiohttp
+import asyncio
+import base64
 from datetime import datetime
 from typing import List, Dict, Optional
+from urllib.parse import urlparse
+
+import aiohttp
 
 from astrbot.api import logger
 from .base_api import BaseAPI
 
 
+DIRECT_API_URL = "https://api.bgm.tv/calendar"
+
+
+def _normalize_proxies(value) -> List[str]:
+    """把配置里的列表/字符串规范化为去尾斜杠的地址列表。"""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [str(item).strip().rstrip("/") for item in value if str(item).strip()]
+
+
 class BGMAPI(BaseAPI):
     """BGM API 处理类"""
-    
-    def __init__(self, session: Optional[aiohttp.ClientSession] = None):
-        """
-        初始化
-        
-        Args:
-            session: 可选的 aiohttp.ClientSession，如果提供则复用
-        """
+
+    def __init__(
+        self,
+        session: Optional[aiohttp.ClientSession] = None,
+        api_proxies=None,
+        image_proxies=None,
+        timeout: int = 25,
+    ):
         super().__init__(session)
-        self.url = "https://api.bgm.tv/calendar"
+        self.api_proxies = _normalize_proxies(api_proxies)
+        self.image_proxies = _normalize_proxies(image_proxies)
+        self.timeout = max(5, int(timeout or 25))
         self.headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         }
-    
+
+    def _api_urls(self) -> List[str]:
+        """按顺序构造候选 API 地址；反代全部失败后仍尝试官方直连。"""
+        urls = [f"{proxy}/calendar" for proxy in self.api_proxies]
+        urls.append(DIRECT_API_URL)
+        return list(dict.fromkeys(urls))
+
+    def _image_candidates(self, image_url: str) -> List[str]:
+        """按顺序构造候选图片地址；最后补上原地址（http 升级为 https）。"""
+        if not image_url:
+            return []
+        path = urlparse(image_url).path
+        if not path:
+            return []
+        urls = [f"{proxy}{path}" for proxy in self.image_proxies]
+        if urlparse(image_url).scheme == "http":
+            image_url = "https://" + image_url[len("http://"):]
+        urls.append(image_url)
+        return list(dict.fromkeys(urls))
+
     async def get_calendar_async(self) -> Optional[List]:
-        """
-        异步方式获取 BGM 日历数据（推荐用于 AstrBot）
-        
-        Returns:
-            API 返回的原始数据，失败返回 None
-        """
-        try:
-            session = await self._get_session()
-            async with session.get(
-                self.url,
-                headers=self.headers,
-                timeout=aiohttp.ClientTimeout(total=10)
-            ) as response:
-                response.raise_for_status()
-                return await response.json()
-        except aiohttp.ClientError as e:
-            logger.warning(f"请求 BGM API 失败: {e}")
-            return None
-        except Exception as e:
-            logger.error(f"获取 BGM 数据失败: {e}", exc_info=True)
-            return None
-    
-    def parse_today_anime(self, api_data: Optional[List], max_count: int = 4) -> List[Dict]:
-        """
-        解析 BGM 数据，提取今日新番
-        
-        Args:
-            api_data: API 返回的原始数据
-            max_count: 最多返回几个新番
-            
-        Returns:
-            格式化的新番列表，格式：
-            [
-                {
-                    'title': '动画名称',
-                    'image': '图片URL'
-                },
-                ...
-            ]
-        """
+        """按配置顺序逐个尝试 API 地址，返回第一个成功的结果。"""
+        session = await self._get_session()
+        for url in self._api_urls():
+            try:
+                async with session.get(
+                    url,
+                    headers=self.headers,
+                    timeout=aiohttp.ClientTimeout(total=self.timeout),
+                ) as response:
+                    response.raise_for_status()
+                    data = await response.json()
+                    if isinstance(data, list):
+                        return data
+                    logger.warning(f"BGM API 返回格式异常: {url}")
+            except asyncio.TimeoutError:
+                logger.warning(f"BGM API 超时，尝试下一个: {url}")
+            except aiohttp.ClientError as e:
+                logger.warning(f"BGM API 请求失败，尝试下一个: {url} ({e})")
+            except Exception as e:
+                logger.warning(f"BGM API 解析失败，尝试下一个: {url} ({e})")
+        logger.error("所有 BGM API 地址均不可用，使用默认新番数据")
+        return None
+
+    async def _resolve_image_async(self, image_url: str) -> str:
+        """逐个尝试图片反代，把首个可用图片内嵌为 data URI，避免渲染时再依赖外网。"""
+        candidates = self._image_candidates(image_url)
+        if not candidates:
+            return ""
+        session = await self._get_session()
+        for url in candidates:
+            try:
+                async with session.get(
+                    url,
+                    headers=self.headers,
+                    timeout=aiohttp.ClientTimeout(total=min(self.timeout, 10)),
+                ) as response:
+                    if response.status != 200:
+                        continue
+                    content_type = response.headers.get("Content-Type", "").split(";")[0].strip()
+                    if not content_type.startswith("image/"):
+                        continue
+                    raw = await response.read()
+                    if raw:
+                        return f"data:{content_type};base64,{base64.b64encode(raw).decode('ascii')}"
+            except Exception as e:
+                logger.debug(f"BGM 图片尝试失败，切换下一个: {url} ({e})")
+        logger.warning(f"所有 BGM 图片地址均不可用: {image_url}")
+        return candidates[0]
+
+    def _extract_anime(self, api_data: Optional[List], max_count: int) -> List[Dict]:
+        """从 BGM calendar 数据中截取今日新番。"""
         if not api_data or not isinstance(api_data, list):
-            return self._get_default_anime()
-        
-        try:
-            # 获取今天是星期几 (0=周一, 6=周日)
-            # BGM API 使用 1-7 表示周一到周日
-            today_weekday = datetime.now().weekday() + 1
-            
-            anime_list = []
-            
-            # 查找今天的数据
-            for day_data in api_data:
-                if not isinstance(day_data, dict):
+            return []
+        today_weekday = datetime.now().weekday() + 1
+        anime_list = []
+        for day_data in api_data:
+            if not isinstance(day_data, dict):
+                continue
+            weekday_id = (day_data.get("weekday") or {}).get("id")
+            if weekday_id != today_weekday:
+                continue
+            for item in day_data.get("items", []):
+                if not isinstance(item, dict):
                     continue
-                
-                weekday_info = day_data.get('weekday', {})
-                weekday_id = weekday_info.get('id')
-                
-                # 找到今天的数据
-                if weekday_id == today_weekday:
-                    items = day_data.get('items', [])
-                    
-                    for item in items:
-                        if not isinstance(item, dict):
-                            continue
-                        
-                        # 优先使用中文名，没有则使用日文名
-                        name_cn = item.get('name_cn', '')
-                        name_jp = item.get('name', '')
-                        title = name_cn if name_cn else name_jp
-                        
-                        # 获取图片（使用 medium 尺寸）
-                        images = item.get('images', {})
-                        image_url = images.get('medium', '') or images.get('common', '')
-                        
-                        if title and image_url:
-                            anime_list.append({
-                                'title': title,
-                                'image': image_url
-                            })
-                        
-                        # 达到最大数量就停止
-                        if len(anime_list) >= max_count:
-                            break
-                    
-                    break
-            
-            # 如果没有找到数据，返回默认值
-            if len(anime_list) == 0:
-                logger.warning("未找到今日新番数据，使用默认数据")
-                return self._get_default_anime()
-            
-            return anime_list
-            
-        except Exception as e:
-            logger.error(f"解析 BGM 数据时出错: {e}", exc_info=True)
+                title = item.get("name_cn", "") or item.get("name", "")
+                images = item.get("images", {}) or {}
+                image_url = images.get("medium", "") or images.get("common", "")
+                if title and image_url:
+                    anime_list.append({"title": title, "image": image_url})
+                if len(anime_list) >= max_count:
+                    return anime_list
+            break
+        return anime_list
+
+    def parse_today_anime(self, api_data: Optional[List], max_count: int = 4) -> List[Dict]:
+        """同步解析新番数据（保留兼容，图片仅做地址改写）。"""
+        anime_list = self._extract_anime(api_data, max_count)
+        if not anime_list:
+            logger.warning("未找到今日新番数据，使用默认数据")
             return self._get_default_anime()
-    
+        for anime in anime_list:
+            candidates = self._image_candidates(anime["image"])
+            anime["image"] = candidates[0] if candidates else ""
+        return anime_list
+
+    async def parse_today_anime_async(self, api_data: Optional[List], max_count: int = 4) -> List[Dict]:
+        """异步解析新番数据，并逐个尝试图片反代。"""
+        anime_list = self._extract_anime(api_data, max_count)
+        if not anime_list:
+            logger.warning("未找到今日新番数据，使用默认数据")
+            return self._get_default_anime()
+        for anime in anime_list:
+            anime["image"] = await self._resolve_image_async(anime["image"])
+        return anime_list
+
     def _get_default_anime(self) -> List[Dict]:
-        """
-        返回默认的新番数据（当 API 失败时使用）
-        
-        Returns:
-            默认新番列表
-        """
+        """API 不可用时的默认展示（不引用缺失的本地图片文件）。"""
         return [
-            {'title': '葬送的芙莉莲 第二季', 'image': './res/image/anime1.jpg'},
-            {'title': '咒术回战 涉谷事变篇', 'image': './res/image/anime2.jpg'},
-            {'title': '间谍过家家 第三季', 'image': './res/image/anime3.jpg'},
-            {'title': '鬼灭之刃 柱训练篇', 'image': './res/image/anime4.jpg'}
+            {"title": "葬送的芙莉莲 第二季", "image": ""},
+            {"title": "咒术回战 涉谷事变篇", "image": ""},
+            {"title": "间谍过家家 第三季", "image": ""},
+            {"title": "鬼灭之刃 柱训练篇", "image": ""},
         ]
-    
+
     async def get_today_anime_async(self, max_count: int = 4) -> List[Dict]:
-        """
-        异步方式获取今日新番数据（推荐用于 AstrBot）
-        
-        Args:
-            max_count: 最多返回几个新番
-            
-        Returns:
-            格式化的今日新番列表
-        """
         api_data = await self.get_calendar_async()
-        return self.parse_today_anime(api_data, max_count)
+        return await self.parse_today_anime_async(api_data, max_count)

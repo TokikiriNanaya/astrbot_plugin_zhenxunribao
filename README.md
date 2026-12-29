@@ -123,6 +123,23 @@ pip install -r requirements.txt
 
 本项目采用 [AGPL-3.0](LICENSE) 许可证。
 
+## 🔧 BGM 反代配置（本 fork 新增）
+
+原版直连 `https://api.bgm.tv/calendar` 在部分网络下不可用。本 fork 在插件配置中增加了三项：
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `bgm_api_proxies` | `["https://bgmapi.anibt.net"]` | API 反代地址列表，按填写顺序逐个尝试；全部失败后仍会尝试官方直连 |
+| `bgm_image_proxies` | `["https://bgmimg.anibt.net"]` | 图片反代地址列表，按填写顺序逐个尝试，首个可用图片会以 data URI 内嵌进日报 |
+| `bgm_request_timeout` | `25` | 单个地址的超时秒数，超时后自动尝试下一个 |
+
+可填多个地址，例如：
+
+```json
+"bgm_api_proxies": ["https://bgmapi.anibt.net", "https://另一个反代.example"],
+"bgm_image_proxies": ["https://bgmimg.anibt.net", "https://另一个图片反代.example"]
+```
+
 ## ❤ 致谢
 
 - [nonebot-plugin-zxreport](https://github.com/HibiKier/nonebot-plugin-zxreport) - 原始项目，由 [HibiKier](https://github.com/HibiKier) 开发
